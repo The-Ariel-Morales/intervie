@@ -1,0 +1,61 @@
+# This file defines a custom composite action.
+# Composite actions allow you to bundle multiple workflow steps into a single reusable action.
+# This is a great way to reduce duplication in your workflows.
+
+name: 'Send Teams Failure Notification'
+description: 'Sends a standardized failure notification to a Microsoft Teams channel and updates the job summary.'
+
+# Inputs define the data that the action expects to receive from the calling workflow.
+inputs:
+  teams-webhook-url:
+    description: 'The webhook URL for the Microsoft Teams channel. Should be stored as a secret.'
+    required: true
+  failure-reason:
+    description: 'The specific reason for the failure (e.g., "Dockerfile not found").'
+    required: true
+  summary-title:
+    description: 'The title to be used in the GitHub Job Summary (e.g., "🔴 Build Skipped").'
+    required: true
+
+runs:
+  using: 'composite' # Specifies that this is a composite action.
+  steps:
+    # This step uses the inputs and the GitHub context from the calling workflow
+    # to construct and send a detailed message to Microsoft Teams.
+    - name: Send notification to Microsoft Teams
+      shell: bash
+      run: |
+        curl -X POST -H 'Content-Type: application/json' \
+        --data "{
+          '@type': 'MessageCard',
+          '@context': 'http://schema.org/extensions',
+          'themeColor': 'FF0000',
+          'summary': 'Workflow Failure: ${{ inputs.failure-reason }}',
+          'sections': [{
+            'activityTitle': '🚨 Workflow Failure in ${{ github.repository }}',
+            'activitySubtitle': 'Triggered by a `${{ github.event_name }}` from `${{ github.actor }}`',
+            'facts': [{
+              'name': 'Reason',
+              'value': '${{ inputs.failure-reason }}'
+            }, {
+              'name': 'Commit',
+              'value': '[${{ github.sha }}](${{ github.server_url }}/${{ github.repository }}/commit/${{ github.sha }})'
+            }, {
+               'name': 'Workflow Run',
+               'value': '[Link to run](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }})'
+            }],
+            'markdown': true
+          }]
+        }" \
+        '${{ inputs.teams-webhook-url }}'
+      continue-on-error: true # Prevents the workflow from failing if the notification step fails.
+
+    # This step updates the Job Summary in the GitHub Actions UI with a concise
+    # summary of the failure.
+    - name: Update Job Summary
+      shell: bash
+      run: |
+        echo "## ${{ inputs.summary-title }}" >> $GITHUB_STEP_SUMMARY
+        echo "A notification has been sent to the development team." >> $GITHUB_STEP_SUMMARY
+        echo "Reason: **${{ inputs.failure-reason }}**" >> $GITHUB_STEP_SUMMARY
+

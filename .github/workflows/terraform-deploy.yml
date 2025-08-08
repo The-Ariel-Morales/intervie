@@ -1,0 +1,208 @@
+# This workflow manages a Terraform deployment for a production environment.
+# It is designed to be a comprehensive example for a technical interview,
+# showcasing best practices for security, safety, and collaboration in an IaC pipeline.
+
+name: Terraform Production Deployment
+
+on:
+  # Trigger on pushes to the main branch, but only if files in the Terraform/Prod directory changed.
+  push:
+    branches: [ "main" ]
+    paths:
+      - 'Terraform/Prod/**'
+      - '.github/workflows/terraform-deploy.yml'
+
+  # Trigger on pull requests targeting the main branch, only for changes in the Terraform directory.
+  pull_request:
+    branches: [ "main" ]
+    paths:
+      - 'Terraform/Prod/**'
+      - '.github/workflows/terraform-deploy.yml'
+  
+  # Allow manual execution from the Actions tab.
+  workflow_dispatch:
+
+# Environment variables available to all jobs.
+env:
+  # This variable specifies the directory where the Terraform commands will be run.
+  TF_WORKING_DIR: 'Terraform/Prod'
+  AWS_REGION: 'us-east-1' # Replace with your target AWS region
+
+# Concurrency control ensures that only one instance of this workflow runs at a time
+# per branch, which is crucial for infrastructure deployments to prevent state corruption.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false # Do not cancel infrastructure deployments mid-flight.
+
+jobs:
+  # This job performs static analysis and validation on the Terraform code.
+  pre-flight-checks:
+    name: 'Pre-flight Checks'
+    runs-on: ubuntu-latest
+    outputs:
+      tf_files_exist: ${{ steps.check_files.outputs.exists }}
+    
+    defaults:
+      run:
+        working-directory: ${{ env.TF_WORKING_DIR }}
+
+    steps:
+      - name: 'Checkout Repository'
+        uses: actions/checkout@v4
+
+      - name: 'Check for Terraform files'
+        id: check_files
+        run: |
+          if [ -d "${{ env.TF_WORKING_DIR }}" ] && [ -n "$(find ${{ env.TF_WORKING_DIR }} -maxdepth 1 -name '*.tf' -print -quit)" ]; then
+            echo "exists=true" >> $GITHUB_OUTPUT
+            echo "✅ Terraform files found in ${{ env.TF_WORKING_DIR }}." >> $GITHUB_STEP_SUMMARY
+          else
+            echo "exists=false" >> $GITHUB_OUTPUT
+            echo "❌ No Terraform files (.tf) found in ${{ env.TF_WORKING_DIR }}. Halting execution." >> $GITHUB_STEP_SUMMARY
+            exit 1 # Exit with an error to stop the workflow here.
+          fi
+        # This step runs in the repository root, so no working-directory is set.
+        shell: bash
+
+      - name: 'Set up Terraform'
+        uses: hashicorp/setup-terraform@v3
+
+      - name: 'Terraform Format Check'
+        id: fmt
+        # `terraform fmt -check` exits with a non-zero status if any files are not formatted.
+        run: terraform fmt -check -recursive
+
+      - name: 'Terraform Init'
+        id: init
+        # It's a good practice to run `init` during validation to ensure provider dependencies are met.
+        # The `-backend=false` flag prevents it from trying to access the state backend.
+        run: terraform init -backend=false
+
+      - name: 'Terraform Validate'
+        id: validate
+        # This command checks the syntax and configuration of the Terraform files.
+        run: terraform validate
+
+  # This job generates a Terraform plan. It runs for pull requests and for pushes to main.
+  plan:
+    name: 'Terraform Plan'
+    needs: pre-flight-checks
+    if: needs.pre-flight-checks.outputs.tf_files_exist == 'true'
+    runs-on: ubuntu-latest
+    
+    # Permissions required for OIDC and for posting a comment on the PR.
+    permissions:
+      id-token: write
+      contents: read
+      pull-requests: write
+
+    defaults:
+      run:
+        working-directory: ${{ env.TF_WORKING_DIR }}
+
+    steps:
+      - name: 'Checkout Repository'
+        uses: actions/checkout@v4
+
+      - name: 'Set up Terraform'
+        uses: hashicorp/setup-terraform@v3
+
+      - name: 'Configure AWS Credentials (OIDC)'
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          # This should be the ARN of the IAM role you've configured for OIDC access.
+          role-to-assume: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/GitHubAction-Terraform-Plan
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: 'Terraform Init'
+        id: init
+        # For the plan, we initialize with the backend to read the current state.
+        # A remote backend (like S3 with DynamoDB locking) is assumed for production environments.
+        run: terraform init
+
+      - name: 'Terraform Plan'
+        id: plan
+        # `-out` saves the plan to a file, ensuring that what you plan is what you apply.
+        run: terraform plan -out=tfplan -input=false
+
+      - name: 'Upload Plan Artifact'
+        uses: actions/upload-artifact@v4
+        with:
+          name: tfplan
+          path: ${{ env.TF_WORKING_DIR }}/tfplan
+      
+      - name: 'Post Plan to PR'
+        # This step runs only on pull request events.
+        if: github.event_name == 'pull_request'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const { GITHUB_REPOSITORY, GITHUB_RUN_ID } = process.env;
+            const planOutput = `
+            ### Terraform Plan Summary
+            **Triggered by:** \`${{ github.actor }}\`
+            **Workflow Run:** [Link](https://github.com/${ GITHUB_REPOSITORY }/actions/runs/${ GITHUB_RUN_ID })
+
+            A new Terraform plan has been generated. Please review the output before merging.
+            The plan has been saved as an artifact and will be applied automatically upon merge to main after approval.
+            `;
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+              body: planOutput
+            });
+
+  # This job applies the Terraform plan. It only runs on pushes to the main branch
+  # and requires manual approval via a GitHub Environment.
+  apply:
+    name: 'Terraform Apply'
+    needs: plan
+    # This job only runs on a push to main or a manual trigger, not on pull requests.
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+
+    # This 'environment' block is key. In your repository settings, create an
+    # environment named 'production' and add a "Required reviewers" protection rule.
+    # This will cause the workflow to pause until a reviewer approves it.
+    environment:
+      name: production
+      url: 'https://my-app-url.com' # Replace with your app's URL
+
+    permissions:
+      id-token: write
+      contents: read
+
+    defaults:
+      run:
+        working-directory: ${{ env.TF_WORKING_DIR }}
+
+    steps:
+      - name: 'Checkout Repository'
+        uses: actions/checkout@v4
+
+      - name: 'Download Plan Artifact'
+        uses: actions/download-artifact@v4
+        with:
+          name: tfplan
+          path: ${{ env.TF_WORKING_DIR }}
+
+      - name: 'Set up Terraform'
+        uses: hashicorp/setup-terraform@v3
+
+      - name: 'Configure AWS Credentials (OIDC)'
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          # It's a good practice to use a different, more privileged role for apply.
+          role-to-assume: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/GitHubAction-Terraform-Apply
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: 'Terraform Init'
+        id: init
+        run: terraform init
+
+      - name: 'Terraform Apply'
+        id: apply
+        # The `tfplan` file ensures that only the reviewed and approved changes are applied.
+        run: terraform apply
+

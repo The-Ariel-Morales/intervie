@@ -1,0 +1,133 @@
+# This workflow is designed for a Node.js project. It's built to be a comprehensive
+# example for a technical interview, showcasing various GitHub Actions features.
+
+name: Node.js Build and Package
+
+# This section defines the triggers for the workflow.
+on:
+  # Run on pushes to the main branch
+  push:
+    branches: [ "main" ]
+  # Run on pull requests targeting the main branch
+  pull_request:
+    branches: [ "main" ]
+  schedule:
+    - cron: '0 21 * * 0'
+  # Allows this workflow to be run manually from the Actions tab
+  workflow_dispatch:
+
+# Concurrency control ensures that for a given branch, only the latest workflow run
+# will proceed, cancelling any older, in-progress runs. This is useful for saving
+# CI minutes on busy branches.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # This first job acts as a gatekeeper. It checks for the presence of a
+  # `package.json` file before allowing the main build to start.
+  # This is a good practice to avoid running expensive build jobs unnecessarily.
+  pre-check:
+    name: Pre-flight Check
+    runs-on: ubuntu-latest
+    outputs:
+      package_json_exists: ${{ steps.check_files.outputs.package_json_exists }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check for package.json
+        id: check_files
+        # This script checks if 'package.json' exists. If it does, it sets an
+        # output variable 'package_json_exists' to 'true'. Other jobs can use this
+        # output to decide whether to run.
+        run: |
+          if [ -f "package.json" ]; then
+            echo "package_json_exists=true" >> $GITHUB_OUTPUT
+            echo "✅ package.json found. Proceeding to build." >> $GITHUB_STEP_SUMMARY
+          else
+            echo "package_json_exists=false" >> $GITHUB_OUTPUT
+            echo "❌ package.json not found. Skipping build." >> $GITHUB_STEP_SUMMARY
+          fi
+
+  # This job builds and packages the application. It will only run if the
+  # `pre-check` job succeeds and confirms that `package.json` exists.
+  build_and_package:
+    name: Build and Package
+    needs: pre-check
+    if: needs.pre-check.outputs.package_json_exists == 'true'
+
+    # This strategy creates a matrix of jobs, running one for each combination
+    # of OS and Node.js version specified. This is a powerful way to test
+    # compatibility across different environments.
+    strategy:
+      fail-fast: false # Allows all jobs in the matrix to complete, even if one fails.
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        node-version: [18.x, 20.x]
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js ${{ matrix.node-version }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+          # This is a key optimization. It caches npm dependencies to speed up
+          # future workflow runs. The cache is keyed by the OS, Node version,
+          # and the hash of the package-lock.json file.
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build application
+        # --if-present prevents an error if the "build" script doesn't exist.
+        run: npm run build --if-present
+
+      - name: Run tests
+        run: npm test
+
+      # The next two steps show how to run platform-specific commands.
+      - name: Package application (Linux)
+        if: runner.os == 'Linux'
+        run: tar -czf package.tar.gz .
+
+      - name: Package application (Windows)
+        if: runner.os == 'Windows'
+        run: Compress-Archive -Path ./* -DestinationPath package.zip -Force
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: package-${{ runner.os }}-${{ matrix.node-version }}
+          # The path depends on the OS, so we provide both. The action is smart
+          # enough to only upload the one that exists.
+          path: |
+            package.tar.gz
+            package.zip
+          if-no-files-found: error
+      
+      - name: Update Job Summary
+        run: echo "📦 Successfully built and packaged for Node.js ${{ matrix.node-version }} on ${{ matrix.os }}." >> $GITHUB_STEP_SUMMARY
+
+  # This job runs only if `package.json` is NOT found.
+  # It demonstrates conditional job execution based on the output of a previous job.
+  notify_missing_package_json:
+    name: Notify on Failure
+    needs: pre-check
+    if: needs.pre-check.outputs.package_json_exists == 'false'
+    runs-on: AnsibleHost
+
+    steps:
+      - name: Send Failure Notification
+        uses: ./.github/actions/teams-notification
+        with:
+          teams-webhook-url: ${{ secrets.TEAMS_WEBHOOK_URL }}
+          summary-title: "🔴 Build Skipped: `package.json` Not Found"
+          failure-reason: "The `package.json` file was not found in the repository root. The build and package process was skipped."
+

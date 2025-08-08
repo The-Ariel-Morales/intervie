@@ -1,0 +1,67 @@
+# This Docker Compose file sets up a local development environment.
+# It includes the main application, a reverse proxy (NGINX), and a database (PostgreSQL).
+version: '3.8'
+
+services:
+  # NGINX Reverse Proxy
+  # This service acts as the entrypoint for all traffic to the application.
+  web:
+    image: nginx:alpine
+    container_name: dev-nginx
+    # Mounts the custom NGINX configuration file into the container.
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/conf.d/default.conf
+    ports:
+      # Exposes port 80 to the host machine for external access.
+      - "80:80"
+    # Depends on the 'app' service to ensure the app is started before NGINX.
+    depends_on:
+      - app
+    networks:
+      - app-network
+
+  # Node.js Application
+  # This is the main application service, built from the Dockerfile in the current directory.
+  app:
+    build: .
+    container_name: dev-app
+    # Environment variables are passed to the application for database connection.
+    # It's a good practice to use a .env file for these in a real project.
+    environment:
+      - POSTGRES_USER=admin
+      - POSTGRES_HOST=db # The service name for the database container
+      - POSTGRES_DB=appdb
+      - POSTGRES_PASSWORD=secret
+    depends_on:
+      - db
+    networks:
+      - app-network
+
+  # PostgreSQL Database
+  # This service runs the database for the application.
+  db:
+    image: postgres:15-alpine
+    container_name: dev-db
+    environment:
+      - POSTGRES_USER=admin
+      - POSTGRES_DB=appdb
+      - POSTGRES_PASSWORD=secret
+    # This 'volume' ensures that the database data persists even if the container is removed and recreated.
+    # This is crucial for stateful services like a database in development.
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    networks:
+      - app-network
+    # Exposing the port is optional but useful for connecting to the DB with an external client.
+    ports:
+      - "5432:5432"
+
+# Networks allow containers to communicate with each other.
+networks:
+  app-network:
+    driver: bridge
+
+# Volumes are used for data persistence.
+volumes:
+  postgres-data:
+    driver: local
